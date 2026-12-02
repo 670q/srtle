@@ -122,26 +122,43 @@ async function loadQuestionsData() {
   }
 }
 
+function ensureAllChaptersInitialized(progressObj) {
+  const target = progressObj && typeof progressObj === "object" ? progressObj : {};
+  Object.keys(CHAPTERS_INFO).forEach(chapId => {
+    if (!target[chapId] || typeof target[chapId] !== "object") {
+      target[chapId] = { correct: 0, wrong: 0, answered: {} };
+    } else if (!target[chapId].answered || typeof target[chapId].answered !== "object") {
+      target[chapId].answered = {};
+    }
+  });
+  return target;
+}
+
 // Load practice statistics from localStorage
 function loadProgressFromStorage() {
   const savedProgress = localStorage.getItem("srtle-practice-progress");
   if (savedProgress) {
-    appState.history.practiceProgress = JSON.parse(savedProgress);
+    try {
+      appState.history.practiceProgress = ensureAllChaptersInitialized(JSON.parse(savedProgress));
+    } catch (_) {
+      appState.history.practiceProgress = ensureAllChaptersInitialized({});
+    }
   } else {
-    // Initialize empty stats
-    Object.keys(CHAPTERS_INFO).forEach(chapId => {
-      appState.history.practiceProgress[chapId] = {
-        correct: 0,
-        wrong: 0,
-        answered: {} // question_id -> true/false (correct/incorrect)
-      };
-    });
+    appState.history.practiceProgress = ensureAllChaptersInitialized({});
   }
   appState.history.lastExamScore = localStorage.getItem("srtle-last-exam-score");
 }
 
-function saveProgressToStorage() {
+let srtleAuthUser = null;
+let lastLoadedSrtleUserId = null;
+let srtleMutationSeq = 0;
+
+function saveProgressToStorage(markGuestDirty = true) {
+  srtleMutationSeq++;
   localStorage.setItem("srtle-practice-progress", JSON.stringify(appState.history.practiceProgress));
+  if (markGuestDirty && !srtleAuthUser) {
+    localStorage.setItem("srtle-has-guest-progress", "1");
+  }
   saveProgressToCloud(false); // Sync in background if authenticated
 }
 
@@ -408,11 +425,22 @@ function renderDashboard(container) {
         </div>
         <div class="chapter-meta">
           <span>تم حل: ${answeredCount} / ${totalCount} سؤال</span>
-          <span>${progressPercent}%</span>
+          <div class="chapter-meta-end">
+            <span>${progressPercent}%</span>
+            ${answeredCount > 0 ? `<button type="button" class="chapter-reset-btn" data-reset-chapter="${chapId}" title="تصفير تقدم هذه الوحدة" aria-label="تصفير تقدم وحدة ${chapName}">↺ تصفير</button>` : ""}
+          </div>
         </div>
       </div>
     `;
-    
+
+    const resetBtn = card.querySelector(`.chapter-reset-btn[data-reset-chapter="${chapId}"]`);
+    if (resetBtn) {
+      resetBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        resetChapterProgress(chapId);
+      });
+    }
+
     card.addEventListener("click", () => {
       startPracticeSession(chapId);
     });
@@ -918,6 +946,9 @@ function selectOption(optionKey) {
     appState.quiz.checkedAnswers.add(idx);
     
     // Save progress stats to localStorage
+    if (!appState.history.practiceProgress[q.chapter_id]) {
+      appState.history.practiceProgress[q.chapter_id] = { correct: 0, wrong: 0, answered: {} };
+    }
     const chapProgress = appState.history.practiceProgress[q.chapter_id];
     
     // Track if this is a first-time answer
@@ -1372,13 +1403,22 @@ function showConfirmationModal(title, message, onConfirm, onCancel = null, confi
 
 // Initialize client
 function initSupabase() {
+  if (window.SRTLEAuth) {
+    supabaseClient = window.SRTLEAuth.createClient();
+    if (supabaseClient) {
+      setupAuthListener();
+      return;
+    }
+  }
   const config = window.SUPABASE_CONFIG || {};
   const storedUrl = localStorage.getItem("srtle-supabase-url") || config.url || "";
   const storedKey = localStorage.getItem("srtle-supabase-key") || config.anonKey || "";
   
   if (storedUrl && storedKey) {
     try {
-      supabaseClient = supabase.createClient(storedUrl, storedKey);
+      supabaseClient = supabase.createClient(storedUrl, storedKey, {
+        auth: { storageKey: "srtle-auth-token", persistSession: true, autoRefreshToken: true }
+      });
       console.log("Supabase Client initialized successfully.");
       setupAuthListener();
     } catch (e) {
@@ -1395,11 +1435,17 @@ function setupAuthListener() {
   
   supabaseClient.auth.onAuthStateChange(async (event, session) => {
     console.log("Auth State Changed:", event);
+    srtleAuthUser = session ? session.user : null;
     if (session) {
+      if (window.SRTLEAuth) window.SRTLEAuth.saveDeviceAccount(session.user);
       updateProfileHeader(session.user);
-      // Automatically load user progress from database
-      await loadProgressFromCloud();
+      if (lastLoadedSrtleUserId !== session.user.id) {
+        lastLoadedSrtleUserId = session.user.id;
+        // Automatically load user progress from database once per sign-in/session
+        await loadProgressFromCloud();
+      }
     } else {
+      lastLoadedSrtleUserId = null;
       updateProfileHeader(null);
       // Clear current progress cache from local state or reload
     }
@@ -1418,9 +1464,10 @@ function updateProfileHeader(user) {
       <button class="profile-avatar-btn" id="profile-menu-btn" title="حساب المستخدم">${firstLetter}</button>
       <div class="profile-menu" id="profile-dropdown-menu">
         <div class="menu-user-info">
-          <div>مسجل الدخول كـ:</div>
+          <div>مسجل الدخول ومحفوظ على الجهاز:</div>
           <div class="menu-user-email">${user.email}</div>
         </div>
+        <a href="login.html?next=index.html" class="menu-item" style="text-decoration: none;">👤 إدارة الحساب والجهاز</a>
         <button class="menu-item" id="menu-sync-now">🔄 مزامنة التقدم الآن</button>
         <button class="menu-item" id="menu-view-history">📊 سجل اختبارات المحاكاة</button>
         <button class="menu-item" id="menu-set-target">🎯 تحديد الدرجة المستهدفة</button>
@@ -1461,29 +1508,30 @@ function updateProfileHeader(user) {
       showGeminiSettingsModal();
     });
     document.getElementById("menu-logout").addEventListener("click", async () => {
-      showConfirmationModal(
-        "تسجيل الخروج",
-        "هل أنت متأكد من رغبتك في تسجيل الخروج؟",
-        async () => {
-          await supabaseClient.auth.signOut();
-          localStorage.removeItem("srtle-practice-progress");
-          window.location.reload();
-        }
-      );
+      const confirmed = window.SRTLEAuth
+        ? await window.SRTLEAuth.confirmDialog({
+            title: "تسجيل الخروج",
+            message: "هل أنت متأكد من رغبتك في تسجيل الخروج من هذا الجهاز؟",
+            confirmText: "نعم، تسجيل الخروج",
+            cancelText: "إلغاء",
+            danger: true
+          })
+        : confirm("هل أنت متأكد من رغبتك في تسجيل الخروج؟");
+      if (confirmed) {
+        await supabaseClient.auth.signOut();
+        localStorage.removeItem("srtle-practice-progress");
+        localStorage.removeItem("srtle-has-guest-progress");
+        window.location.reload();
+      }
     });
   } else {
-    // Logged out / Disconnected: show Login or Setup settings button
-    const hasConfig = (window.SUPABASE_CONFIG && window.SUPABASE_CONFIG.anonKey) || localStorage.getItem("srtle-supabase-key");
-    if (hasConfig) {
+    // Logged out / Disconnected: direct link to persistent login page
+    if (supabaseClient) {
       container.innerHTML = `
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <span style="font-size: 0.75rem; color: var(--success); background-color: var(--success-bg); padding: 4px 8px; border-radius: 4px; font-weight: 700; display: inline-block;">متصل بقاعدة البيانات ✅</span>
-          <button id="btn-login-modal" class="btn btn-primary btn-sm" style="font-family: 'Cairo', sans-serif;">
-            تسجيل الدخول 🔑
-          </button>
-        </div>
+        <a href="login.html?next=index.html" id="btn-login-link" class="btn btn-primary btn-sm" style="font-family: 'Cairo', sans-serif; gap: 6px; text-decoration: none;">
+          <span>تسجيل الدخول</span> 🔑
+        </a>
       `;
-      document.getElementById("btn-login-modal").addEventListener("click", () => showLoginModal());
     } else {
       // Prompt user to connect Supabase
       container.innerHTML = `
@@ -2235,8 +2283,52 @@ async function loadUserProfile() {
   }
 }
 
+async function resetChapterProgress(chapId) {
+  const chapName = CHAPTERS_INFO[chapId] || chapId;
+  const confirmed = window.SRTLEAuth
+    ? await window.SRTLEAuth.confirmDialog({
+        title: `تصفير تقدم وحدة ${chapId}`,
+        message: `هل تريد مسح جميع الأسئلة المحلولة في وحدة "${chapName}"؟ لن تتأثر باقي الوحدات.`,
+        confirmText: "نعم، تصفير الوحدة",
+        cancelText: "إلغاء",
+        danger: true
+      })
+    : confirm(`هل تريد تصفير تقدم وحدة "${chapName}"؟`);
+
+  if (!confirmed) return;
+
+  srtleMutationSeq++;
+  appState.history.practiceProgress[chapId] = {
+    correct: 0,
+    wrong: 0,
+    answered: {}
+  };
+  localStorage.setItem("srtle-practice-progress", JSON.stringify(appState.history.practiceProgress));
+
+  if (supabaseClient) {
+    try {
+      const { data: { user } } = await supabaseClient.auth.getUser();
+      if (user) {
+        await supabaseClient
+          .from("question_attempts")
+          .delete()
+          .eq("user_id", user.id)
+          .eq("chapter_id", chapId);
+        await saveProgressToCloud(false);
+      }
+    } catch (err) {
+      console.error("Failed to reset chapter progress in cloud:", err);
+    }
+  }
+
+  if (appState.currentView === "dashboard") {
+    switchView("dashboard");
+  }
+}
+
 async function loadProgressFromAttempts() {
   if (!supabaseClient) return;
+  const startSeq = srtleMutationSeq;
   
   try {
     const { data: { user } } = await supabaseClient.auth.getUser();
@@ -2244,45 +2336,57 @@ async function loadProgressFromAttempts() {
     
     const { data: attempts, error } = await supabaseClient
       .from("question_attempts")
-      .select("question_id, chapter_id, is_correct");
+      .select("question_id, chapter_id, is_correct")
+      .eq("user_id", user.id);
       
     if (error) throw error;
-    
-    const progress = {};
+    if (srtleMutationSeq !== startSeq) return;
+
+    const { data: progressRow } = await supabaseClient
+      .from("user_progress")
+      .select("practice_progress")
+      .eq("user_id", user.id)
+      .maybeSingle();
+
+    const cloudSummary = (progressRow && progressRow.practice_progress) || {};
+    const attemptsMap = {};
     Object.keys(CHAPTERS_INFO).forEach(chapId => {
-      progress[chapId] = {
-        correct: 0,
-        wrong: 0,
-        answered: {}
-      };
+      attemptsMap[chapId] = { correct: 0, wrong: 0, answered: {} };
     });
-    
+
     if (attempts && attempts.length > 0) {
       attempts.forEach(att => {
         const chapId = att.chapter_id;
-        if (!progress[chapId]) {
-          progress[chapId] = { correct: 0, wrong: 0, answered: {} };
+        if (!attemptsMap[chapId]) {
+          attemptsMap[chapId] = { correct: 0, wrong: 0, answered: {} };
         }
-        progress[chapId].answered[att.question_id] = att.is_correct;
-      });
-      
-      Object.keys(progress).forEach(chapId => {
-        let correct = 0;
-        let wrong = 0;
-        Object.keys(progress[chapId].answered).forEach(qId => {
-          if (progress[chapId].answered[qId] === true) {
-            correct++;
-          } else {
-            wrong++;
-          }
-        });
-        progress[chapId].correct = correct;
-        progress[chapId].wrong = wrong;
+        attemptsMap[chapId].answered[att.question_id] = att.is_correct;
       });
     }
-    
-    appState.history.practiceProgress = progress;
-    localStorage.setItem("srtle-practice-progress", JSON.stringify(progress));
+
+    let mergedCloud = window.SRTLEAuth
+      ? window.SRTLEAuth.mergeChapterProgressMaps(attemptsMap, cloudSummary)
+      : attemptsMap;
+
+    const hasGuestProgress = localStorage.getItem("srtle-has-guest-progress") === "1";
+    const totalCloudSolved = Object.values(mergedCloud).reduce(
+      (sum, c) => sum + (c && c.answered ? Object.keys(c.answered).length : 0),
+      0
+    );
+
+    if ((hasGuestProgress || totalCloudSolved === 0) && window.SRTLEAuth) {
+      mergedCloud = window.SRTLEAuth.mergeChapterProgressMaps(
+        appState.history.practiceProgress,
+        mergedCloud
+      );
+      localStorage.removeItem("srtle-has-guest-progress");
+      appState.history.practiceProgress = mergedCloud;
+      saveProgressToStorage(false);
+    } else {
+      localStorage.removeItem("srtle-has-guest-progress");
+      appState.history.practiceProgress = mergedCloud;
+      localStorage.setItem("srtle-practice-progress", JSON.stringify(mergedCloud));
+    }
   } catch (err) {
     console.error("Failed to load progress from attempts:", err);
   }

@@ -48,6 +48,13 @@
           <a href="mock6.html" class="active">📋 Mock 6th</a>
         </nav>
 
+        <!-- User Profile / Login Button -->
+        <div class="user-profile-header" id="user-profile-area">
+          <a href="login.html?next=mock6.html" class="btn btn-primary btn-sm" style="font-family: 'Cairo', sans-serif; gap: 6px; text-decoration: none;">
+            <span>تسجيل الدخول</span> 🔑
+          </a>
+        </div>
+
         <!-- Theme Toggle Button -->
         <button id="theme-toggle" class="btn btn-secondary icon-btn" title="تغيير المظهر">
           <span class="theme-icon-light">☀️</span>
@@ -64,6 +71,18 @@
       <p>جاري تحميل أسئلة Mock Exam 6th Edition (4,439 سؤال)...</p>
     </div>
   </main>
+
+  <!-- Supabase JS Client library -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script>
+    {
+      const script = document.createElement("script");
+      script.src = "config.js";
+      script.onerror = () => {};
+      document.head.appendChild(script);
+    }
+  </script>
+  <script src="auth-client.js"></script>
 
   <!-- Mock6 App Script -->
   <script src="mock6-app.js"></script>

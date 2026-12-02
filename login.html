@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>تسجيل الدخول وحفظ التقدم - محاكي اختبار الهيئة</title>
+  <meta name="description" content="تسجيل الدخول أو إنشاء حساب لحفظ تقدمك في جميع الوحدات ومزامنة جهازك سحابياً">
+  <meta name="color-scheme" content="light dark">
+
+  <script>
+    {
+      const colorScheme = localStorage.getItem("color-scheme") || "light dark";
+      document.querySelector('meta[name="color-scheme"]').content = colorScheme;
+    }
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700;800&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="step-style.css">
+</head>
+<body>
+
+  <header class="app-header">
+    <div class="header-container">
+      <a href="index.html" class="logo-area" style="text-decoration: none; color: inherit;">
+        <div class="logo-icon">🔐</div>
+        <div class="logo-text">
+          <h1>حسابي وحفظ التقدم</h1>
+          <span>مزامنة تلقائية وحفظ الجلسة على جهازك</span>
+        </div>
+      </a>
+
+      <div class="header-actions">
+        <nav class="nav-switcher" aria-label="التنقل الرئيسي">
+          <a href="index.html">🩺 اختبار الهيئة</a>
+          <a href="step.html">📝 اختبار STEP</a>
+          <a href="mock6.html">📋 Mock 6th</a>
+        </nav>
+
+        <button id="theme-toggle" type="button" class="btn btn-secondary icon-btn" title="تغيير المظهر" aria-label="تغيير المظهر">
+          <span class="theme-icon-light">☀️</span>
+          <span class="theme-icon-dark">🌙</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="app-main" id="login-main">
+    <div class="login-page-shell">
+
+      <!-- Auth Card (Shown when signed out) -->
+      <section class="login-card" id="auth-card" aria-labelledby="auth-page-heading">
+        <div class="login-card-header">
+          <h2 id="auth-page-heading">تسجيل الدخول لحفظ التقدم</h2>
+          <p>تُحفَظ إجاباتك في جميع الوحدات وتبقى مسجّلاً على هذا الجهاز تلقائياً دون إعادة تسجيل الدخول.</p>
+        </div>
+
+        <div id="device-saved-pill" class="device-saved-pill" hidden>
+          <span>📱 آخر حساب على هذا الجهاز: <strong id="device-saved-email"></strong></span>
+          <button type="button" id="btn-fill-saved-email" class="btn btn-secondary btn-sm" style="font-family: 'Cairo', sans-serif;">تعبئة البريد</button>
+        </div>
+
+        <div class="auth-tabs" role="tablist" aria-label="نوع الحساب">
+          <button type="button" role="tab" aria-selected="true" aria-controls="signin-form" class="auth-tab active" id="tab-signin">تسجيل دخول</button>
+          <button type="button" role="tab" aria-selected="false" aria-controls="signup-form" class="auth-tab" id="tab-signup">حساب جديد</button>
+          <button type="button" role="tab" aria-selected="false" aria-controls="reset-form" class="auth-tab" id="tab-reset">استعادة كلمة المرور</button>
+        </div>
+
+        <div id="login-status" class="login-status-box" role="status" aria-live="polite"></div>
+
+        <!-- Sign In Form -->
+        <form id="signin-form" class="login-form" method="post" novalidate>
+          <div class="form-group">
+            <label for="signin-email">البريد الإلكتروني <span aria-hidden="true">*</span></label>
+            <input
+              type="email"
+              id="signin-email"
+              name="email"
+              autocomplete="username"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="none"
+              enterkeyhint="next"
+              placeholder="name@example.com"
+              required
+            >
+          </div>
+
+          <div class="form-group">
+            <label for="signin-password">كلمة المرور <span aria-hidden="true">*</span></label>
+            <div class="password-input-row">
+              <input
+                type="password"
+                id="signin-password"
+                name="password"
+                autocomplete="current-password"
+                minlength="6"
+                enterkeyhint="done"
+                placeholder="••••••••"
+                required
+              >
+              <button
+                type="button"
+                id="toggle-signin-password"
+                class="toggle-pw-btn"
+                aria-pressed="false"
+                aria-label="إظهار كلمة المرور"
+              >إظهار</button>
+            </div>
+          </div>
+
+          <div class="remember-row">
+            <input type="checkbox" id="remember-device-signin" name="remember_device" checked>
+            <label for="remember-device-signin">حفظ هذا الجهاز وحسابي (البقاء متصلاً تلقائياً)</label>
+          </div>
+
+          <button type="submit" id="btn-signin-submit" class="btn btn-primary login-submit-btn">
+            تسجيل الدخول وحفظ التقدم
+          </button>
+        </form>
+
+        <!-- Sign Up Form -->
+        <form id="signup-form" class="login-form" method="post" novalidate hidden>
+          <div class="form-group">
+            <label for="signup-name">الاسم الكامل (اختياري)</label>
+            <input
+              type="text"
+              id="signup-name"
+              name="full_name"
+              autocomplete="name"
+              enterkeyhint="next"
+              placeholder="مثال: أنس محمد"
+            >
+          </div>
+
+          <div class="form-group">
+            <label for="signup-email">البريد الإلكتروني <span aria-hidden="true">*</span></label>
+            <input
+              type="email"
+              id="signup-email"
+              name="email"
+              autocomplete="username"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="none"
+              enterkeyhint="next"
+              placeholder="name@example.com"
+              required
+            >
+          </div>
+
+          <div class="form-group">
+            <label for="signup-password">كلمة المرور <span aria-hidden="true">*</span></label>
+            <div class="password-input-row">
+              <input
+                type="password"
+                id="signup-password"
+                name="password"
+                autocomplete="new-password"
+                minlength="6"
+                aria-describedby="signup-pw-hint"
+                enterkeyhint="done"
+                placeholder="6 أحرف أو أكثر"
+                required
+              >
+              <button
+                type="button"
+                id="toggle-signup-password"
+                class="toggle-pw-btn"
+                aria-pressed="false"
+                aria-label="إظهار كلمة المرور"
+              >إظهار</button>
+            </div>
+            <span id="signup-pw-hint" style="font-size: 0.8rem; color: var(--text-secondary);">6 أحرف أو أكثر، ويمكنك لصق كلمة المرور أو حفظها في المتصفح.</span>
+          </div>
+
+          <div class="remember-row">
+            <input type="checkbox" id="remember-device-signup" name="remember_device" checked>
+            <label for="remember-device-signup">حفظ هذا الجهاز وحسابي (البقاء متصلاً تلقائياً)</label>
+          </div>
+
+          <button type="submit" id="btn-signup-submit" class="btn btn-primary login-submit-btn">
+            إنشاء حساب وحفظ التقدم
+          </button>
+        </form>
+
+        <!-- Reset Password Form -->
+        <form id="reset-form" class="login-form" method="post" novalidate hidden>
+          <div class="form-group">
+            <label for="reset-email">البريد الإلكتروني المسجّل <span aria-hidden="true">*</span></label>
+            <input
+              type="email"
+              id="reset-email"
+              name="email"
+              autocomplete="username"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="none"
+              enterkeyhint="done"
+              placeholder="name@example.com"
+              required
+            >
+          </div>
+
+          <button type="submit" id="btn-reset-submit" class="btn btn-primary login-submit-btn">
+            إرسال رابط استعادة كلمة المرور
+          </button>
+        </form>
+      </section>
+
+      <!-- Account Overview Card (Shown when already signed in) -->
+      <section class="login-card" id="account-card" aria-labelledby="account-heading" hidden>
+        <div class="login-card-header">
+          <h2 id="account-heading">✅ حسابك محفوظ ومتصل</h2>
+          <p id="account-identity-line"></p>
+        </div>
+
+        <div id="account-status" class="login-status-box" role="status" aria-live="polite"></div>
+
+        <div class="account-summary-grid">
+          <div class="account-stat-tile">
+            <span class="tile-label">🩺 اختبار الهيئة</span>
+            <span class="tile-val" id="stat-srtle-count">—</span>
+          </div>
+          <div class="account-stat-tile">
+            <span class="tile-label">📋 Mock 6th Edition</span>
+            <span class="tile-val" id="stat-mock6-count">—</span>
+          </div>
+          <div class="account-stat-tile">
+            <span class="tile-label">📝 اختبار STEP</span>
+            <span class="tile-val" id="stat-step-count">—</span>
+          </div>
+        </div>
+
+        <div class="remember-row">
+          <input type="checkbox" id="account-remember-toggle" checked>
+          <label for="account-remember-toggle">حفظ هذا الجهاز متصلاً دائماً</label>
+        </div>
+
+        <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+          <button type="button" id="btn-sync-now" class="btn btn-primary" style="flex: 1; min-height: 44px; font-family: 'Cairo', sans-serif;">
+            🔄 مزامنة التقدم الآن
+          </button>
+          <button type="button" id="btn-account-logout" class="btn btn-secondary" style="min-height: 44px; color: var(--danger-light); font-family: 'Cairo', sans-serif;">
+            🚪 تسجيل الخروج
+          </button>
+        </div>
+
+        <div class="account-links-row">
+          <a href="mock6.html" class="btn btn-secondary">📋 الانتقال إلى Mock 6th</a>
+          <a href="index.html" class="btn btn-secondary">🩺 اختبار الهيئة</a>
+          <a href="step.html" class="btn btn-secondary">📝 اختبار STEP</a>
+        </div>
+      </section>
+
+      <!-- Secondary Info Card placed underneath so mobile keyboard doesn't cover submit buttons -->
+      <section class="login-benefits-card" aria-label="مميزات الحساب">
+        <h3>لماذا تسجّل الدخول؟</h3>
+        <ul class="login-benefits-list">
+          <li>حفظ جميع إجاباتك وتقدمك في <strong>Mock 6th Edition</strong> و<strong>اختبار الهيئة</strong> و<strong>STEP</strong> تلقائياً.</li>
+          <li>البقاء مسجّلاً على جهازك (آيفون / آيباد / كمبيوتر) مع تجديد تلقائي للجلسة دون إعادة تسجيل الدخول.</li>
+          <li>مزامنة سحابية فورية بين أجهزتك، مع إمكانية <strong>تصفير كل وحدة بشكل مستقل</strong> متى أردت.</li>
+        </ul>
+      </section>
+
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script>
+    {
+      const script = document.createElement("script");
+      script.src = "config.js";
+      script.onerror = () => {};
+      document.head.appendChild(script);
+    }
+  </script>
+  <script src="auth-client.js"></script>
+  <script src="login-app.js"></script>
+</body>
+</html>

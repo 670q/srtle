@@ -2,6 +2,10 @@
 // MOCK EXAM 6TH EDITION - MAIN APPLICATION
 // ==========================================
 let allQuestions = [];
+let supabaseClient = null;
+let currentAuthUser = null;
+let lastLoadedMock6UserId = null;
+let mock6MutationSeq = 0;
 let mock6State = {
   currentView: "loading",    // 'loading', 'dashboard', 'quiz', 'results'
   quiz: {
@@ -47,6 +51,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupTheme();
   setupGlobalEvents();
   loadProgressFromStorage();
+  initMock6Auth();
   await loadQuestionsData();
 });
 
@@ -101,17 +106,223 @@ async function loadQuestionsData() {
 }
 
 // ==========================================
-// PROGRESS PERSISTENCE
+// PROGRESS PERSISTENCE & CLOUD SYNC
 // ==========================================
 function loadProgressFromStorage() {
   const saved = localStorage.getItem("mock6-progress");
   if (saved) {
-    mock6State.progress = JSON.parse(saved);
+    try {
+      mock6State.progress = JSON.parse(saved) || {};
+    } catch (_) {
+      mock6State.progress = {};
+    }
   }
 }
 
-function saveProgressToStorage() {
+function saveProgressToStorage(isAnswerMutation = false) {
+  mock6MutationSeq++;
   localStorage.setItem("mock6-progress", JSON.stringify(mock6State.progress));
+  if (isAnswerMutation && !currentAuthUser) {
+    localStorage.setItem("mock6-has-guest-progress", "1");
+  }
+  if (currentAuthUser) {
+    saveMock6ProgressToCloud();
+  }
+}
+
+function recalculateChapterStats(prog) {
+  let correct = 0;
+  let wrong = 0;
+  Object.keys(prog.answered || {}).forEach(qId => {
+    if (prog.answered[qId] === true) correct++;
+    else wrong++;
+  });
+  prog.correct = correct;
+  prog.wrong = wrong;
+}
+
+function initMock6Auth() {
+  if (!window.SRTLEAuth) return;
+  supabaseClient = window.SRTLEAuth.createClient();
+  if (!supabaseClient) {
+    renderProfileHeader(null);
+    return;
+  }
+
+  supabaseClient.auth.onAuthStateChange(async (event, session) => {
+    currentAuthUser = session ? session.user : null;
+    renderProfileHeader(currentAuthUser);
+    if (currentAuthUser) {
+      window.SRTLEAuth.saveDeviceAccount(currentAuthUser);
+      if (lastLoadedMock6UserId !== currentAuthUser.id) {
+        lastLoadedMock6UserId = currentAuthUser.id;
+        await loadMock6ProgressFromCloud();
+      }
+    } else {
+      lastLoadedMock6UserId = null;
+    }
+  });
+}
+
+function renderProfileHeader(user) {
+  const container = document.getElementById("user-profile-area");
+  if (!container) return;
+
+  if (user) {
+    const email = user.email || "حسابي";
+    const fullName = user.user_metadata && user.user_metadata.full_name;
+    const initial = (fullName || email).charAt(0).toUpperCase();
+    container.innerHTML = `
+      <div style="position: relative;">
+        <button type="button" class="profile-avatar-btn" id="btn-profile-menu" title="حسابي (${window.SRTLEAuth.escapeHtml(email)})" aria-expanded="false">
+          ${window.SRTLEAuth.escapeHtml(initial)}
+        </button>
+        <div class="profile-menu" id="profile-dropdown">
+          <div class="menu-user-info">
+            <div>متصل ومحفوظ على الجهاز</div>
+            <div class="menu-user-email">${window.SRTLEAuth.escapeHtml(email)}</div>
+          </div>
+          <a href="login.html?next=mock6.html" class="menu-item" style="text-decoration: none;">
+            👤 إدارة الحساب والجهاز
+          </a>
+          <button type="button" class="menu-item" id="btn-sync-mock6">
+            🔄 مزامنة التقدم الآن
+          </button>
+          <button type="button" class="menu-item menu-item-danger" id="btn-logout-mock6">
+            🚪 تسجيل الخروج
+          </button>
+        </div>
+      </div>
+    `;
+
+    const menuBtn = document.getElementById("btn-profile-menu");
+    const dropdown = document.getElementById("profile-dropdown");
+    menuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willShow = !dropdown.classList.contains("show");
+      dropdown.classList.toggle("show", willShow);
+      menuBtn.setAttribute("aria-expanded", String(willShow));
+    });
+    document.addEventListener("click", (e) => {
+      if (!container.contains(e.target)) {
+        dropdown.classList.remove("show");
+        menuBtn.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    document.getElementById("btn-sync-mock6").addEventListener("click", async () => {
+      dropdown.classList.remove("show");
+      await saveMock6ProgressToCloud(true);
+    });
+
+    document.getElementById("btn-logout-mock6").addEventListener("click", async () => {
+      dropdown.classList.remove("show");
+      const confirmed = await window.SRTLEAuth.confirmDialog({
+        title: "تسجيل الخروج",
+        message: "هل تريد تسجيل الخروج من هذا الجهاز؟ سيبقى تقدمك محفوظاً في حسابك السحابي.",
+        confirmText: "نعم، تسجيل الخروج",
+        cancelText: "إلغاء",
+        danger: true
+      });
+      if (!confirmed) return;
+      await supabaseClient.auth.signOut();
+    });
+  } else {
+    container.innerHTML = `
+      <a href="login.html?next=mock6.html" id="btn-login-link" class="btn btn-primary btn-sm" style="font-family: 'Cairo', sans-serif; gap: 6px; text-decoration: none;">
+        <span>تسجيل الدخول</span> 🔑
+      </a>
+    `;
+  }
+}
+
+async function loadMock6ProgressFromCloud() {
+  if (!supabaseClient || !currentAuthUser) return;
+  const startSeq = mock6MutationSeq;
+  try {
+    const { data, error } = await supabaseClient
+      .from("mock6_user_progress")
+      .select("progress_data")
+      .eq("user_id", currentAuthUser.id)
+      .maybeSingle();
+
+    if (error) throw error;
+    if (mock6MutationSeq !== startSeq) {
+      // User mutated progress (answered or reset) while initial cloud fetch was in flight
+      return;
+    }
+
+    const cloudProgress = (data && data.progress_data) || {};
+    const hasGuestProgress = localStorage.getItem("mock6-has-guest-progress") === "1";
+    const shouldMergeLocal = hasGuestProgress || Object.keys(cloudProgress).length === 0;
+
+    if (shouldMergeLocal) {
+      mock6State.progress = window.SRTLEAuth.mergeChapterProgressMaps(
+        mock6State.progress,
+        cloudProgress
+      );
+      localStorage.removeItem("mock6-has-guest-progress");
+      localStorage.setItem("mock6-progress", JSON.stringify(mock6State.progress));
+      if (Object.keys(mock6State.progress).length > 0) {
+        await saveMock6ProgressToCloud();
+      }
+    } else {
+      mock6State.progress = cloudProgress;
+      localStorage.setItem("mock6-progress", JSON.stringify(cloudProgress));
+    }
+
+    if (mock6State.currentView === "dashboard") {
+      renderDashboard();
+    }
+  } catch (err) {
+    console.error("Failed to load Mock6 progress from cloud:", err);
+  }
+}
+
+async function saveMock6ProgressToCloud(showAlert = false) {
+  if (!supabaseClient || !currentAuthUser) return;
+  try {
+    const { error } = await supabaseClient
+      .from("mock6_user_progress")
+      .upsert({
+        user_id: currentAuthUser.id,
+        progress_data: mock6State.progress || {},
+        updated_at: new Date().toISOString()
+      });
+    if (error) throw error;
+    if (showAlert) {
+      alert("تمت مزامنة تقدمك في Mock 6th بنجاح! 💾");
+    }
+  } catch (err) {
+    console.error("Failed to save Mock6 progress to cloud:", err);
+    if (showAlert) {
+      alert("تعذر حفظ التقدم سحابياً: " + err.message);
+    }
+  }
+}
+
+async function resetMock6ChapterProgress(chapterId) {
+  const ch = MOCK6_CHAPTERS[chapterId];
+  const chName = ch ? `${ch.title} (${ch.titleEn})` : chapterId;
+  const confirmed = window.SRTLEAuth
+    ? await window.SRTLEAuth.confirmDialog({
+        title: `تصفير تقدم وحدة ${chapterId}`,
+        message: `هل تريد مسح جميع الأسئلة المحلولة في وحدة "${chName}"؟ لن تتأثر باقي الوحدات.`,
+        confirmText: "نعم، تصفير الوحدة",
+        cancelText: "إلغاء",
+        danger: true
+      })
+    : confirm(`هل تريد تصفير تقدم وحدة "${chName}"؟`);
+
+  if (!confirmed) return;
+
+  mock6MutationSeq++;
+  delete mock6State.progress[chapterId];
+  localStorage.setItem("mock6-progress", JSON.stringify(mock6State.progress));
+  if (currentAuthUser) {
+    await saveMock6ProgressToCloud();
+  }
+  renderDashboard();
 }
 
 function getChapterProgress(chapterId) {
@@ -132,9 +343,18 @@ function switchView(viewName) {
 }
 
 function setupGlobalEvents() {
-  document.getElementById("go-home").addEventListener("click", () => {
+  document.getElementById("go-home").addEventListener("click", async () => {
     if (mock6State.currentView === "quiz") {
-      if (confirm("هل تريد الخروج من الاختبار الحالي؟")) {
+      const confirmed = window.SRTLEAuth
+        ? await window.SRTLEAuth.confirmDialog({
+            title: "الخروج من التدريب",
+            message: "هل تريد الخروج والعودة للرئيسية؟ الأسئلة التي قمت بحلها تم حفظها بالفعل.",
+            confirmText: "نعم، خروج",
+            cancelText: "متابعة التدريب",
+            danger: false
+          })
+        : confirm("هل تريد الخروج من الاختبار الحالي؟");
+      if (confirmed) {
         switchView("dashboard");
       }
     } else {
@@ -183,7 +403,10 @@ function renderDashboard() {
           </div>
           <div class="card-meta">
             <span>${chQuestions.length} سؤال${chWithAnswers < chQuestions.length ? ` (${chWithAnswers} مع إجابة)` : ''}</span>
-            <span>${answeredCount > 0 ? `✅ ${answeredCount} تم حلها` : ''}</span>
+            <div class="chapter-meta-end">
+              ${answeredCount > 0 ? `<span class="answer-count">✅ ${answeredCount} تم حلها</span>` : ''}
+              ${answeredCount > 0 ? `<button type="button" class="chapter-reset-btn" data-reset-chapter="${chId}" title="تصفير تقدم هذه الوحدة" aria-label="تصفير تقدم وحدة ${ch.title}">↺ تصفير</button>` : ''}
+            </div>
           </div>
         </div>
       </div>
@@ -271,6 +494,15 @@ function renderDashboard() {
     });
   });
 
+  // Bind per-unit reset buttons cleanly without triggering card modal
+  document.querySelectorAll(".chapter-reset-btn[data-reset-chapter]").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const chId = btn.dataset.resetChapter;
+      resetMock6ChapterProgress(chId);
+    });
+  });
+
   // Bind chapter card clicks
   document.querySelectorAll(".mock6-chapter-card").forEach(card => {
     card.addEventListener("click", () => {
@@ -279,11 +511,21 @@ function renderDashboard() {
     });
   });
 
-  // Reset progress
-  document.getElementById("btn-reset-progress").addEventListener("click", () => {
-    if (confirm("هل أنت متأكد من مسح جميع بيانات التدريب؟ لا يمكن التراجع عن هذا.")) {
+  // Reset all progress
+  document.getElementById("btn-reset-progress").addEventListener("click", async () => {
+    const confirmed = window.SRTLEAuth
+      ? await window.SRTLEAuth.confirmDialog({
+          title: "مسح جميع بيانات التدريب",
+          message: "هل أنت متأكد من تصفير جميع وحدات Mock 6th Edition؟ لا يمكن التراجع عن هذا.",
+          confirmText: "نعم، مسح الكل",
+          cancelText: "إلغاء",
+          danger: true
+        })
+      : confirm("هل أنت متأكد من مسح جميع بيانات التدريب؟ لا يمكن التراجع عن هذا.");
+    if (confirmed) {
       mock6State.progress = {};
-      saveProgressToStorage();
+      localStorage.removeItem("mock6-has-guest-progress");
+      saveProgressToStorage(false);
       renderDashboard();
     }
   });
@@ -364,6 +606,11 @@ function showChapterStartModal(chapterId) {
         <button class="btn btn-primary" id="btn-start-quiz" style="font-family: 'Cairo', sans-serif; padding: 12px; background: #e65100; border-color: #e65100;">
           ابدأ التدريب 🚀
         </button>
+        ${answeredCount > 0 ? `
+          <button type="button" class="btn btn-secondary" id="btn-reset-unit-modal" style="font-family: 'Cairo', sans-serif; color: var(--danger-light); border-color: color-mix(in srgb, var(--danger-light) 40%, transparent);">
+            🗑️ تصفير تقدم هذه الوحدة (${answeredCount} سؤال)
+          </button>
+        ` : ""}
         <button class="btn btn-secondary" id="btn-cancel-modal" style="font-family: 'Cairo', sans-serif;">
           إلغاء
         </button>
@@ -371,6 +618,14 @@ function showChapterStartModal(chapterId) {
     </div>
   `;
   document.body.appendChild(overlay);
+
+  const resetUnitModalBtn = document.getElementById("btn-reset-unit-modal");
+  if (resetUnitModalBtn) {
+    resetUnitModalBtn.addEventListener("click", async () => {
+      overlay.remove();
+      await resetMock6ChapterProgress(chapterId);
+    });
+  }
 
   // Start quiz
   document.getElementById("btn-start-quiz").addEventListener("click", () => {
@@ -396,7 +651,7 @@ function startQuiz(chapterId, mode, count) {
   if (mode === "with-answers") {
     questions = questions.filter(q => q.answer);
   } else if (mode === "unanswered") {
-    questions = questions.filter(q => !prog.answered[q.id]);
+    questions = questions.filter(q => !(q.id in prog.answered));
   } else if (mode === "wrong") {
     questions = questions.filter(q => prog.answered[q.id] === false);
   }
@@ -617,16 +872,12 @@ function renderQuizView() {
         quiz.answers[q.id] = selectedKey;
         // Immediately mark as checked (no "Check Answer" button needed)
         quiz.checkedAnswers.add(quiz.currentIndex);
-        // Record progress
+        // Record progress without double-counting previously answered items
         const isCorrect = selectedKey === q.answer;
         const prog = getChapterProgress(quiz.chapterId);
         prog.answered[q.id] = isCorrect;
-        if (isCorrect) {
-          prog.correct++;
-        } else {
-          prog.wrong++;
-        }
-        saveProgressToStorage();
+        recalculateChapterStats(prog);
+        saveProgressToStorage(true);
         renderQuizView();
       });
     });

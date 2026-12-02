@@ -2,7 +2,7 @@
 -- SRTLE MOCK EXAM - SUPABASE DATABASE SCHEMA
 -- =====================================================================
 -- Copy and paste this SQL script into the Supabase SQL Editor on your dashboard.
--- Link: https://supabase.com/dashboard/project/hpsuubkkokftyexcciwv/sql/new
+-- Link: https://supabase.com/dashboard/project/ogmjfsvkemzqzgynrgsi/sql/new
 
 -- ---------------------------------------------------------------------
 -- 1. PROFILES TABLE
@@ -286,3 +286,55 @@ CREATE POLICY "Users can read their own step sessions" ON public.step_exam_sessi
 DROP POLICY IF EXISTS "Users can insert their own step sessions" ON public.step_exam_sessions;
 CREATE POLICY "Users can insert their own step sessions" ON public.step_exam_sessions
   FOR INSERT TO authenticated WITH CHECK ((select auth.uid()) = user_id);
+
+-- Additional columns / policies / tables for full app + Mock 6 + per-unit reset
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS full_name TEXT;
+
+DROP POLICY IF EXISTS "Users can insert their own profile" ON public.profiles;
+CREATE POLICY "Users can insert their own profile" ON public.profiles
+  FOR INSERT TO authenticated WITH CHECK ((select auth.uid()) = id);
+
+DROP POLICY IF EXISTS "Users can delete their own attempts" ON public.question_attempts;
+CREATE POLICY "Users can delete their own attempts" ON public.question_attempts
+  FOR DELETE TO authenticated USING ((select auth.uid()) = user_id);
+
+DROP POLICY IF EXISTS "Users can delete their own step progress" ON public.step_user_progress;
+CREATE POLICY "Users can delete their own step progress" ON public.step_user_progress
+  FOR DELETE TO authenticated USING ((select auth.uid()) = user_id);
+
+-- System config table
+CREATE TABLE IF NOT EXISTS public.system_config (
+  key TEXT PRIMARY KEY,
+  value TEXT,
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+ALTER TABLE public.system_config ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Anyone can read system config" ON public.system_config;
+CREATE POLICY "Anyone can read system config" ON public.system_config
+  FOR SELECT TO authenticated, anon USING (true);
+
+-- Mock 6th Edition User Progress table
+CREATE TABLE IF NOT EXISTS public.mock6_user_progress (
+  user_id UUID REFERENCES auth.users ON DELETE CASCADE PRIMARY KEY,
+  progress_data JSONB NOT NULL DEFAULT '{}'::JSONB,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.mock6_user_progress ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Users can read their own mock6 progress" ON public.mock6_user_progress;
+CREATE POLICY "Users can read their own mock6 progress" ON public.mock6_user_progress
+  FOR SELECT TO authenticated USING ((select auth.uid()) = user_id);
+
+DROP POLICY IF EXISTS "Users can insert their own mock6 progress" ON public.mock6_user_progress;
+CREATE POLICY "Users can insert their own mock6 progress" ON public.mock6_user_progress
+  FOR INSERT TO authenticated WITH CHECK ((select auth.uid()) = user_id);
+
+DROP POLICY IF EXISTS "Users can update their own mock6 progress" ON public.mock6_user_progress;
+CREATE POLICY "Users can update their own mock6 progress" ON public.mock6_user_progress
+  FOR UPDATE TO authenticated USING ((select auth.uid()) = user_id) WITH CHECK ((select auth.uid()) = user_id);
+
+DROP POLICY IF EXISTS "Users can delete their own mock6 progress" ON public.mock6_user_progress;
+CREATE POLICY "Users can delete their own mock6 progress" ON public.mock6_user_progress
+  FOR DELETE TO authenticated USING ((select auth.uid()) = user_id);
+
+CREATE INDEX IF NOT EXISTS idx_question_attempts_user_chapter ON public.question_attempts (user_id, chapter_id);

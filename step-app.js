@@ -118,13 +118,22 @@ function setScheme(scheme) {
 // SUPABASE INIT
 // ==========================================
 function initSupabase() {
+  if (window.SRTLEAuth) {
+    supabaseClient = window.SRTLEAuth.createClient();
+    if (supabaseClient) {
+      setupAuthListener();
+      return;
+    }
+  }
   const config = window.SUPABASE_CONFIG || {};
   const storedUrl = localStorage.getItem("srtle-supabase-url") || config.url || "";
   const storedKey = localStorage.getItem("srtle-supabase-key") || config.anonKey || "";
 
   if (storedUrl && storedKey) {
     try {
-      supabaseClient = supabase.createClient(storedUrl, storedKey);
+      supabaseClient = supabase.createClient(storedUrl, storedKey, {
+        auth: { storageKey: "srtle-auth-token", persistSession: true, autoRefreshToken: true }
+      });
       console.log("Supabase Client initialized for STEP.");
       setupAuthListener();
     } catch (e) {
@@ -139,6 +148,7 @@ function setupAuthListener() {
   if (!supabaseClient) return;
   supabaseClient.auth.onAuthStateChange(async (event, session) => {
     if (session) {
+      if (window.SRTLEAuth) window.SRTLEAuth.saveDeviceAccount(session.user);
       updateProfileHeader(session.user);
       await loadProgressStats();
       if (stepState.currentView === "dashboard") renderDashboard();
@@ -158,9 +168,10 @@ function updateProfileHeader(user) {
       <button class="profile-avatar-btn" id="profile-menu-btn" title="حساب المستخدم">${firstLetter}</button>
       <div class="profile-menu" id="profile-dropdown-menu">
         <div class="menu-user-info">
-          <div>مسجل الدخول كـ:</div>
+          <div>مسجل الدخول ومحفوظ على الجهاز:</div>
           <div class="menu-user-email">${user.email}</div>
         </div>
+        <a href="login.html?next=step.html" class="menu-item" style="text-decoration: none;">👤 إدارة الحساب والجهاز</a>
         <button class="menu-item menu-item-danger" id="menu-logout">🚪 تسجيل الخروج</button>
       </div>
     `;
@@ -173,18 +184,25 @@ function updateProfileHeader(user) {
       if (menu) menu.classList.remove("show");
     });
     document.getElementById("menu-logout").addEventListener("click", async () => {
+      const confirmed = window.SRTLEAuth
+        ? await window.SRTLEAuth.confirmDialog({
+            title: "تسجيل الخروج",
+            message: "هل تريد تسجيل الخروج من هذا الجهاز؟",
+            confirmText: "نعم، تسجيل الخروج",
+            cancelText: "إلغاء",
+            danger: true
+          })
+        : confirm("هل تريد تسجيل الخروج؟");
+      if (!confirmed) return;
       await supabaseClient.auth.signOut();
       window.location.reload();
     });
   } else {
     container.innerHTML = `
-      <button id="btn-login-modal" class="btn btn-primary btn-sm" style="font-family: 'Cairo', sans-serif; gap: 6px;">
+      <a href="login.html?next=step.html" id="btn-login-link" class="btn btn-primary btn-sm" style="font-family: 'Cairo', sans-serif; gap: 6px; text-decoration: none;">
         <span>تسجيل الدخول</span> 🔑
-      </button>
+      </a>
     `;
-    document.getElementById("btn-login-modal").addEventListener("click", () => {
-      showLoginModal();
-    });
   }
 }
 
@@ -384,7 +402,10 @@ function renderDashboard() {
                   </div>
                   <div class="card-meta">
                     <span>${prog.answered} / ${prog.total} سؤال</span>
-                    <span class="badge ${sec.badgeClass}">${sec.titleEn}</span>
+                    <div class="chapter-meta-end">
+                      <span class="badge ${sec.badgeClass}">${sec.titleEn}</span>
+                      ${prog.answered > 0 ? `<button type="button" class="chapter-reset-btn" data-reset-section="${sec.id}" title="تصفير تقدم هذا القسم" aria-label="تصفير تقدم قسم ${sec.title}">↺ تصفير</button>` : ""}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -395,6 +416,14 @@ function renderDashboard() {
     </div>
   `;
 
+  // Bind section reset buttons
+  document.querySelectorAll(".chapter-reset-btn[data-reset-section]").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      resetStepSectionProgress(btn.dataset.resetSection);
+    });
+  });
+
   // Bind section card clicks
   document.querySelectorAll(".step-section-card").forEach(card => {
     card.addEventListener("click", () => {
@@ -402,6 +431,50 @@ function renderDashboard() {
       showSectionStartModal(sectionId);
     });
   });
+}
+
+async function resetStepSectionProgress(sectionId) {
+  const sec = STEP_SECTIONS[sectionId];
+  const title = sec ? sec.title : sectionId;
+  const confirmed = window.SRTLEAuth
+    ? await window.SRTLEAuth.confirmDialog({
+        title: `تصفير تقدم ${title}`,
+        message: `هل تريد مسح جميع إجاباتك المحفوظة في قسم "${title}"؟`,
+        confirmText: "نعم، تصفير القسم",
+        cancelText: "إلغاء",
+        danger: true
+      })
+    : confirm(`هل تريد تصفير تقدم قسم "${title}"؟`);
+
+  if (!confirmed) return;
+
+  if (supabaseClient) {
+    try {
+      const { data: { user } } = await supabaseClient.auth.getUser();
+      if (user) {
+        const { data: qRows } = await supabaseClient
+          .from("step_questions")
+          .select("id")
+          .eq("section", sectionId);
+        const qIds = (qRows || []).map(r => r.id);
+        if (qIds.length > 0) {
+          await supabaseClient
+            .from("step_user_progress")
+            .delete()
+            .eq("user_id", user.id)
+            .in("question_id", qIds);
+        }
+      }
+    } catch (e) {
+      console.error("Failed to reset STEP section progress:", e);
+    }
+  }
+
+  if (stepState.progress[sectionId]) {
+    stepState.progress[sectionId].answered = 0;
+    stepState.progress[sectionId].correct = 0;
+  }
+  renderDashboard();
 }
 
 // ==========================================
