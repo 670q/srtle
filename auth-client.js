@@ -197,6 +197,7 @@
     ]);
 
     allChapters.forEach((chapId) => {
+      if (chapId.startsWith("_")) return;
       const cloudChap = (cloudMap && cloudMap[chapId]) || {};
       const localChap = (localMap && localMap[chapId]) || {};
       const answered = Object.assign(

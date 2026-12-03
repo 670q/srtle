@@ -7,7 +7,7 @@ let currentAuthUser = null;
 let lastLoadedMock6UserId = null;
 let mock6MutationSeq = 0;
 let mock6State = {
-  currentView: "loading",    // 'loading', 'dashboard', 'quiz', 'results'
+  currentView: "loading",    // 'loading', 'dashboard', 'quiz', 'results', 'study'
   quiz: {
     chapterId: null,
     chapterName: "",
@@ -19,7 +19,14 @@ let mock6State = {
     mode: "practice",         // 'practice' or 'exam'
     navExpanded: false        // hidden by default until user clicks toggle button
   },
+  study: {
+    chapterId: null,          // chapterId or "flagged"
+    filter: "all",            // 'all', 'with-answers', 'flagged'
+    search: "",
+    limit: 40
+  },
   progress: {},               // chapter_id -> { answered: {id: true/false}, correct: 0, wrong: 0 }
+  flagged: new Set(),         // Set of stringified question IDs marked for review
   filterChapter: "all"
 };
 
@@ -112,11 +119,50 @@ function loadProgressFromStorage() {
   const saved = localStorage.getItem("mock6-progress");
   if (saved) {
     try {
-      mock6State.progress = JSON.parse(saved) || {};
+      const parsed = JSON.parse(saved) || {};
+      delete parsed._flagged;
+      mock6State.progress = parsed;
     } catch (_) {
       mock6State.progress = {};
     }
   }
+  const savedFlagged = localStorage.getItem("mock6-flagged");
+  if (savedFlagged) {
+    try {
+      const arr = JSON.parse(savedFlagged);
+      if (Array.isArray(arr)) {
+        mock6State.flagged = new Set(arr.map(String));
+      }
+    } catch (_) {
+      mock6State.flagged = new Set();
+    }
+  }
+}
+
+function isQuestionFlagged(qId) {
+  return mock6State.flagged.has(String(qId));
+}
+
+function saveFlaggedToStorage() {
+  mock6MutationSeq++;
+  localStorage.setItem("mock6-flagged", JSON.stringify(Array.from(mock6State.flagged)));
+  if (!currentAuthUser) {
+    localStorage.setItem("mock6-has-guest-progress", "1");
+  }
+  if (currentAuthUser) {
+    saveMock6ProgressToCloud();
+  }
+}
+
+function toggleQuestionFlag(qId) {
+  const key = String(qId);
+  if (mock6State.flagged.has(key)) {
+    mock6State.flagged.delete(key);
+  } else {
+    mock6State.flagged.add(key);
+  }
+  saveFlaggedToStorage();
+  return mock6State.flagged.has(key);
 }
 
 function saveProgressToStorage(isAnswerMutation = false) {
@@ -252,7 +298,11 @@ async function loadMock6ProgressFromCloud() {
       return;
     }
 
-    const cloudProgress = (data && data.progress_data) || {};
+    const rawCloud = (data && data.progress_data) || {};
+    const cloudFlagged = Array.isArray(rawCloud._flagged) ? rawCloud._flagged.map(String) : [];
+    const cloudProgress = Object.assign({}, rawCloud);
+    delete cloudProgress._flagged;
+
     const hasGuestProgress = localStorage.getItem("mock6-has-guest-progress") === "1";
     const shouldMergeLocal = hasGuestProgress || Object.keys(cloudProgress).length === 0;
 
@@ -261,14 +311,18 @@ async function loadMock6ProgressFromCloud() {
         mock6State.progress,
         cloudProgress
       );
+      cloudFlagged.forEach(id => mock6State.flagged.add(id));
       localStorage.removeItem("mock6-has-guest-progress");
       localStorage.setItem("mock6-progress", JSON.stringify(mock6State.progress));
-      if (Object.keys(mock6State.progress).length > 0) {
+      localStorage.setItem("mock6-flagged", JSON.stringify(Array.from(mock6State.flagged)));
+      if (Object.keys(mock6State.progress).length > 0 || mock6State.flagged.size > 0) {
         await saveMock6ProgressToCloud();
       }
     } else {
       mock6State.progress = cloudProgress;
+      mock6State.flagged = new Set(cloudFlagged);
       localStorage.setItem("mock6-progress", JSON.stringify(cloudProgress));
+      localStorage.setItem("mock6-flagged", JSON.stringify(cloudFlagged));
     }
 
     if (mock6State.currentView === "dashboard") {
@@ -282,11 +336,16 @@ async function loadMock6ProgressFromCloud() {
 async function saveMock6ProgressToCloud(showAlert = false) {
   if (!supabaseClient || !currentAuthUser) return;
   try {
+    const payload = Object.assign({}, mock6State.progress || {});
+    delete payload._flagged;
+    if (mock6State.flagged.size > 0) {
+      payload._flagged = Array.from(mock6State.flagged);
+    }
     const { error } = await supabaseClient
       .from("mock6_user_progress")
       .upsert({
         user_id: currentAuthUser.id,
-        progress_data: mock6State.progress || {},
+        progress_data: payload,
         updated_at: new Date().toISOString()
       });
     if (error) throw error;
@@ -340,6 +399,7 @@ function switchView(viewName) {
   if (viewName === "dashboard") renderDashboard();
   else if (viewName === "quiz") renderQuizView();
   else if (viewName === "results") renderResultsView();
+  else if (viewName === "study") renderStudyView();
 }
 
 function setupGlobalEvents() {
@@ -384,6 +444,7 @@ function renderDashboard() {
   const chapterCardsHTML = Object.entries(MOCK6_CHAPTERS).map(([chId, ch]) => {
     const chQuestions = allQuestions.filter(q => q.chapter_id === chId);
     const chWithAnswers = chQuestions.filter(q => q.answer).length;
+    const chFlaggedCount = chQuestions.filter(q => isQuestionFlagged(q.id)).length;
     const prog = getChapterProgress(chId);
     const answeredCount = Object.keys(prog.answered).length;
     const progressPercent = chQuestions.length > 0 ? Math.round((answeredCount / chQuestions.length) * 100) : 0;
@@ -394,7 +455,10 @@ function renderDashboard() {
         <div class="card-body">
           <div class="card-header-row">
             <div class="card-icon">${ch.icon}</div>
-            <span class="chapter-badge">${chId}</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              ${chFlaggedCount > 0 ? `<span class="chapter-flag-badge" title="أسئلة للمراجعة">🚩 ${chFlaggedCount}</span>` : ""}
+              <span class="chapter-badge">${chId}</span>
+            </div>
           </div>
           <div class="card-title">${ch.titleEn}</div>
           <div class="card-subtitle">${ch.title}</div>
@@ -413,6 +477,8 @@ function renderDashboard() {
     `;
   }).join("");
 
+  const flaggedTotalCount = allQuestions.filter(q => isQuestionFlagged(q.id)).length;
+
   container.innerHTML = `
     <div class="step-dashboard mock6-page mock6-dashboard">
 
@@ -422,6 +488,24 @@ function renderDashboard() {
         <h2>Mock Exam 6th Edition — A Survival Guide</h2>
         <p>تدرب على أكثر من 4,000 سؤال من الإصدار السادس لاختبار الهيئة السعودية للتخصصات الصحية. أسئلة مقسمة حسب الفصول مع الإجابات.</p>
       </section>
+
+      <!-- Flagged Questions for Review Banner -->
+      ${flaggedTotalCount > 0 ? `
+        <section class="mock6-review-banner">
+          <div class="review-banner-info">
+            <h3>🚩 أسئلة للمراجعة (${flaggedTotalCount} سؤال)</h3>
+            <p>الأسئلة التي أضفتها لقائمة المراجعة محفوظة هنا لمراجعتها السريعة أو التدرب عليها.</p>
+          </div>
+          <div class="review-banner-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-start-flagged-quiz" style="font-family: 'Cairo', sans-serif; background: #d97706; border-color: #d97706;">
+              🎯 تدريب على أسئلة المراجعة
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-view-flagged-study" style="font-family: 'Cairo', sans-serif;">
+              📖 عرض كامل أسئلة المراجعة
+            </button>
+          </div>
+        </section>
+      ` : ""}
 
       <!-- Stats Row -->
       <section class="mock6-stats-row">
@@ -494,6 +578,16 @@ function renderDashboard() {
     });
   });
 
+  // Bind Flagged Review Banner actions
+  const btnFlaggedQuiz = document.getElementById("btn-start-flagged-quiz");
+  if (btnFlaggedQuiz) {
+    btnFlaggedQuiz.addEventListener("click", () => startFlaggedReviewQuiz());
+  }
+  const btnFlaggedStudy = document.getElementById("btn-view-flagged-study");
+  if (btnFlaggedStudy) {
+    btnFlaggedStudy.addEventListener("click", () => openChapterStudyView("flagged"));
+  }
+
   // Bind per-unit reset buttons cleanly without triggering card modal
   document.querySelectorAll(".chapter-reset-btn[data-reset-chapter]").forEach(btn => {
     btn.addEventListener("click", (e) => {
@@ -550,6 +644,7 @@ function showChapterStartModal(chapterId) {
 
   const chQuestions = allQuestions.filter(q => q.chapter_id === chapterId);
   const withAnswers = chQuestions.filter(q => q.answer).length;
+  const flaggedInChapter = chQuestions.filter(q => isQuestionFlagged(q.id)).length;
   const prog = getChapterProgress(chapterId);
   const answeredCount = Object.keys(prog.answered).length;
 
@@ -588,6 +683,10 @@ function showChapterStartModal(chapterId) {
             <input type="radio" name="quiz-mode" value="wrong">
             <span>الأسئلة الخاطئة فقط (${prog.wrong})</span>
           </label>
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="radio" name="quiz-mode" value="flagged">
+            <span>🚩 أسئلة للمراجعة فقط (${flaggedInChapter})</span>
+          </label>
         </div>
       </div>
 
@@ -606,6 +705,9 @@ function showChapterStartModal(chapterId) {
         <button class="btn btn-primary" id="btn-start-quiz" style="font-family: 'Cairo', sans-serif; padding: 12px; background: #e65100; border-color: #e65100;">
           ابدأ التدريب 🚀
         </button>
+        <button type="button" class="btn btn-secondary mock6-study-all-btn" id="btn-study-all-qa" style="font-family: 'Cairo', sans-serif; padding: 11px;">
+          📖 عرض كامل الأسئلة والأجوبة (${chQuestions.length} سؤال)
+        </button>
         ${answeredCount > 0 ? `
           <button type="button" class="btn btn-secondary" id="btn-reset-unit-modal" style="font-family: 'Cairo', sans-serif; color: var(--danger-light); border-color: color-mix(in srgb, var(--danger-light) 40%, transparent);">
             🗑️ تصفير تقدم هذه الوحدة (${answeredCount} سؤال)
@@ -618,6 +720,11 @@ function showChapterStartModal(chapterId) {
     </div>
   `;
   document.body.appendChild(overlay);
+
+  document.getElementById("btn-study-all-qa").addEventListener("click", () => {
+    overlay.remove();
+    openChapterStudyView(chapterId);
+  });
 
   const resetUnitModalBtn = document.getElementById("btn-reset-unit-modal");
   if (resetUnitModalBtn) {
@@ -654,10 +761,12 @@ function startQuiz(chapterId, mode, count) {
     questions = questions.filter(q => !(q.id in prog.answered));
   } else if (mode === "wrong") {
     questions = questions.filter(q => prog.answered[q.id] === false);
+  } else if (mode === "flagged") {
+    questions = questions.filter(q => isQuestionFlagged(q.id));
   }
 
   if (questions.length === 0) {
-    alert("لا توجد أسئلة متاحة لهذا الفلتر.");
+    alert(mode === "flagged" ? "لا توجد أسئلة مضافة للمراجعة في هذا الفصل." : "لا توجد أسئلة متاحة لهذا الفلتر.");
     return;
   }
 
@@ -684,6 +793,26 @@ function startQuiz(chapterId, mode, count) {
   switchView("quiz");
 }
 
+function startFlaggedReviewQuiz() {
+  const flaggedQuestions = allQuestions.filter(q => isQuestionFlagged(q.id));
+  if (flaggedQuestions.length === 0) {
+    alert("لا توجد أسئلة مضافة للمراجعة حالياً.");
+    return;
+  }
+  mock6State.quiz = {
+    chapterId: "flagged",
+    chapterName: "أسئلة للمراجعة",
+    questions: [...flaggedQuestions],
+    currentIndex: 0,
+    answers: {},
+    checkedAnswers: new Set(),
+    sessionStartTime: Date.now(),
+    mode: "practice",
+    navExpanded: false
+  };
+  switchView("quiz");
+}
+
 // ==========================================
 // QUIZ VIEW
 // ==========================================
@@ -695,8 +824,9 @@ function renderQuizView() {
 
   const isChecked = quiz.checkedAnswers.has(quiz.currentIndex);
   const selectedAnswer = quiz.answers[q.id];
-  const ch = MOCK6_CHAPTERS[quiz.chapterId];
+  const ch = MOCK6_CHAPTERS[quiz.chapterId] || { icon: "🚩", titleEn: "Flagged Questions Review", title: "أسئلة للمراجعة" };
   const hasAnswer = !!q.answer;
+  const isFlagged = isQuestionFlagged(q.id);
 
   // Build question navigator dots
   const dotsHTML = quiz.questions.map((qItem, idx) => {
@@ -710,7 +840,8 @@ function renderQuizView() {
     } else if (quiz.answers[qItem.id]) {
       dotClass = "answered";
     }
-    return `<div class="q-dot ${dotClass}" data-idx="${idx}">${idx + 1}</div>`;
+    const flaggedClass = isQuestionFlagged(qItem.id) ? " flagged" : "";
+    return `<div class="q-dot ${dotClass}${flaggedClass}" data-idx="${idx}">${idx + 1}</div>`;
   }).join("");
 
   // Build options HTML
@@ -779,9 +910,18 @@ function renderQuizView() {
 
       <!-- Quiz Header -->
       <div class="mock6-quiz-header">
-        <span class="section-badge">${ch.icon} ${ch.titleEn} (${quiz.chapterId})</span>
+        <span class="section-badge">${ch.icon} ${ch.titleEn} (${quiz.chapterId === "flagged" ? "مراجعة" : quiz.chapterId})</span>
         <div class="mock6-quiz-header-actions">
           <span class="q-counter">سؤال ${quiz.currentIndex + 1} من ${quiz.questions.length}</span>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm mock6-flag-btn ${isFlagged ? 'is-flagged' : ''}"
+            id="btn-flag-question"
+            aria-pressed="${isFlagged}"
+            title="إضافة أو إزالة من أسئلة المراجعة"
+          >
+            ${isFlagged ? '🚩 مضاف للمراجعة' : '🏳️ للمراجعة'}
+          </button>
           <button
             type="button"
             class="btn btn-secondary btn-sm mock6-nav-toggle-btn"
@@ -832,6 +972,19 @@ function renderQuizView() {
     </div>
   `;
 
+  // Flag/bookmark toggle for review
+  const flagBtn = document.getElementById("btn-flag-question");
+  if (flagBtn) {
+    flagBtn.addEventListener("click", () => {
+      const nowFlagged = toggleQuestionFlag(q.id);
+      flagBtn.classList.toggle("is-flagged", nowFlagged);
+      flagBtn.setAttribute("aria-pressed", String(nowFlagged));
+      flagBtn.textContent = nowFlagged ? "🚩 مضاف للمراجعة" : "🏳️ للمراجعة";
+      const currentDot = document.querySelector(`.q-dot[data-idx="${quiz.currentIndex}"]`);
+      if (currentDot) currentDot.classList.toggle("flagged", nowFlagged);
+    });
+  }
+
   // Toggle question navigator visibility
   const toggleNavBtn = document.getElementById("btn-toggle-nav");
   const navPanel = document.getElementById("q-navigator");
@@ -874,7 +1027,7 @@ function renderQuizView() {
         quiz.checkedAnswers.add(quiz.currentIndex);
         // Record progress without double-counting previously answered items
         const isCorrect = selectedKey === q.answer;
-        const prog = getChapterProgress(quiz.chapterId);
+        const prog = getChapterProgress(q.chapter_id || quiz.chapterId);
         prog.answered[q.id] = isCorrect;
         recalculateChapterStats(prog);
         saveProgressToStorage(true);
@@ -919,7 +1072,7 @@ function renderQuizView() {
 function renderResultsView() {
   const container = document.getElementById("app-view");
   const quiz = mock6State.quiz;
-  const ch = MOCK6_CHAPTERS[quiz.chapterId];
+  const ch = MOCK6_CHAPTERS[quiz.chapterId] || { icon: "🚩", titleEn: "Flagged Questions Review", title: "أسئلة للمراجعة" };
 
   let correctCount = 0;
   let answeredCount = 0;
@@ -1043,3 +1196,231 @@ window.closeMock6ImageModal = function() {
   const modal = document.getElementById("mock6-img-modal");
   if (modal) modal.classList.remove("active");
 };
+
+// ==========================================
+// FULL CHAPTER Q&A STUDY VIEW
+// ==========================================
+function openChapterStudyView(chapterId) {
+  mock6State.study = {
+    chapterId,
+    filter: chapterId === "flagged" ? "flagged" : "all",
+    search: "",
+    limit: 40
+  };
+  switchView("study");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function renderStudyView() {
+  const container = document.getElementById("app-view");
+  const study = mock6State.study;
+  const isFlaggedView = study.chapterId === "flagged";
+  const ch = isFlaggedView
+    ? { icon: "🚩", titleEn: "Flagged Questions", title: "أسئلة للمراجعة" }
+    : (MOCK6_CHAPTERS[study.chapterId] || { icon: "📖", titleEn: study.chapterId, title: "" });
+
+  const baseQuestions = isFlaggedView
+    ? allQuestions.filter(q => isQuestionFlagged(q.id))
+    : allQuestions.filter(q => q.chapter_id === study.chapterId);
+
+  const searchQ = (study.search || "").trim().toLowerCase();
+  const filtered = baseQuestions.filter(q => {
+    if (study.filter === "with-answers" && !q.answer) return false;
+    if (study.filter === "flagged" && !isQuestionFlagged(q.id)) return false;
+    if (searchQ) {
+      const hay = [
+        q.original_num,
+        q.question,
+        q.rule,
+        q.explanation,
+        ...Object.values(q.options || {})
+      ].join(" ").toLowerCase();
+      if (!hay.includes(searchQ)) return false;
+    }
+    return true;
+  });
+
+  const visibleLimit = study.limit > 0 ? Math.min(study.limit, filtered.length) : filtered.length;
+  const visibleQuestions = filtered.slice(0, visibleLimit);
+  const flaggedCount = baseQuestions.filter(q => isQuestionFlagged(q.id)).length;
+  const withAnswersCount = baseQuestions.filter(q => q.answer).length;
+
+  const cardsHTML = visibleQuestions.map((q, idx) => {
+    const isFlagged = isQuestionFlagged(q.id);
+    const qCh = MOCK6_CHAPTERS[q.chapter_id];
+    const optionsHTML = Object.keys(q.options || {}).map(key => {
+      const isCorrectOpt = q.answer && key === q.answer;
+      return `
+        <div class="mock6-option study-option ${isCorrectOpt ? "correct" : ""}">
+          <span class="option-letter">${key.toUpperCase()}</span>
+          <span>${q.options[key]}</span>
+        </div>
+      `;
+    }).join("");
+
+    const imageHTML = q.image ? `
+      <div class="mock6-q-image-container">
+        <img src="${q.image}" alt="صورة السؤال ${q.original_num}" class="mock6-q-image" onclick="openMock6ImageModal('${q.image}')" loading="lazy" />
+        <div class="image-zoom-hint">🔍 انقر على الصورة لتكبيرها</div>
+      </div>
+    ` : "";
+
+    return `
+      <article class="mock6-question-card mock6-study-card" data-qid="${q.id}">
+        <div class="study-card-top">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="q-num-badge">#${idx + 1} · ${q.original_num}</span>
+            ${isFlaggedView && qCh ? `<span class="chapter-badge">${q.chapter_id} · ${qCh.titleEn}</span>` : ""}
+            ${q.answer ? `<span class="study-answer-pill">✅ الإجابة: ${q.answer.toUpperCase()}</span>` : `<span class="study-no-answer-pill">بدون إجابة محفوظة</span>`}
+          </div>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm mock6-flag-btn ${isFlagged ? 'is-flagged' : ''}"
+            data-study-flag="${q.id}"
+            aria-pressed="${isFlagged}"
+          >
+            ${isFlagged ? '🚩 مضاف للمراجعة' : '🏳️ للمراجعة'}
+          </button>
+        </div>
+
+        <div class="q-text" style="margin-top: 10px;">${q.question}</div>
+
+        ${imageHTML}
+
+        <div class="mock6-options-list">
+          ${optionsHTML}
+        </div>
+
+        ${q.rule ? `
+          <div class="mock6-rule-card" style="margin-top: 14px;">
+            <div class="rule-title">⚡ قاعدة حل السؤال (Golden Rule):</div>
+            <div class="rule-content">${q.rule}</div>
+          </div>
+        ` : ""}
+
+        ${q.explanation ? `
+          <div class="mock6-explanation-card">
+            <div class="explanation-title">📖 الشرح والتعليل العلمي:</div>
+            <div class="explanation-content">${q.explanation}</div>
+          </div>
+        ` : ""}
+      </article>
+    `;
+  }).join("");
+
+  container.innerHTML = `
+    <div class="mock6-study-container mock6-page">
+      <div class="mock6-study-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-study-back" style="font-family: 'Cairo', sans-serif;">
+            ← العودة للرئيسية
+          </button>
+          <span class="section-badge">${ch.icon} ${ch.titleEn} · عرض كامل الأسئلة والأجوبة (${filtered.length})</span>
+        </div>
+        ${!isFlaggedView ? `
+          <button type="button" class="btn btn-primary btn-sm" id="btn-study-to-quiz" style="font-family: 'Cairo', sans-serif; background: #e65100; border-color: #e65100;">
+            🎯 ابدأ اختبار هذا الفصل
+          </button>
+        ` : (baseQuestions.length > 0 ? `
+          <button type="button" class="btn btn-primary btn-sm" id="btn-study-flagged-quiz" style="font-family: 'Cairo', sans-serif; background: #d97706; border-color: #d97706;">
+            🎯 تدريب على أسئلة المراجعة
+          </button>
+        ` : "")}
+      </div>
+
+      <div class="mock6-filter-bar mock6-study-toolbar">
+        <input
+          type="search"
+          id="study-search-input"
+          class="search-input"
+          placeholder="ابحث في الأسئلة أو الإجابات أو الشرح..."
+          value="${window.SRTLEAuth ? window.SRTLEAuth.escapeHtml(study.search) : study.search}"
+          style="direction: rtl; text-align: right; font-family: 'Cairo', sans-serif;"
+        />
+        <button type="button" class="filter-chip ${study.filter === 'all' ? 'active' : ''}" data-study-filter="all">الكل (${baseQuestions.length})</button>
+        <button type="button" class="filter-chip ${study.filter === 'with-answers' ? 'active' : ''}" data-study-filter="with-answers">مع إجابة (${withAnswersCount})</button>
+        <button type="button" class="filter-chip ${study.filter === 'flagged' ? 'active' : ''}" data-study-filter="flagged">🚩 للمراجعة (${flaggedCount})</button>
+      </div>
+
+      <div class="mock6-study-list">
+        ${cardsHTML || `
+          <div class="mock6-question-card" style="text-align: center; padding: 36px 20px; color: var(--text-secondary);">
+            لا توجد أسئلة مطابقة للفلتر الحالي.
+          </div>
+        `}
+      </div>
+
+      ${visibleLimit < filtered.length ? `
+        <div class="mock6-study-more-row">
+          <button type="button" class="btn btn-primary" id="btn-study-load-more" style="font-family: 'Cairo', sans-serif; background: #e65100; border-color: #e65100;">
+            عرض 40 سؤالاً إضافياً (متبقي ${filtered.length - visibleLimit})
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-study-show-all" style="font-family: 'Cairo', sans-serif;">
+            عرض الكل (${filtered.length})
+          </button>
+        </div>
+      ` : ""}
+    </div>
+  `;
+
+  document.getElementById("btn-study-back").addEventListener("click", () => switchView("dashboard"));
+
+  const toQuizBtn = document.getElementById("btn-study-to-quiz");
+  if (toQuizBtn) {
+    toQuizBtn.addEventListener("click", () => showChapterStartModal(study.chapterId));
+  }
+
+  const flaggedQuizBtn = document.getElementById("btn-study-flagged-quiz");
+  if (flaggedQuizBtn) {
+    flaggedQuizBtn.addEventListener("click", () => startFlaggedReviewQuiz());
+  }
+
+  const searchInput = document.getElementById("study-search-input");
+  searchInput.addEventListener("input", () => {
+    mock6State.study.search = searchInput.value;
+    mock6State.study.limit = 40;
+    renderStudyView();
+    const restored = document.getElementById("study-search-input");
+    if (restored) {
+      restored.focus();
+      restored.setSelectionRange(restored.value.length, restored.value.length);
+    }
+  });
+
+  document.querySelectorAll("[data-study-filter]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      mock6State.study.filter = btn.dataset.studyFilter;
+      mock6State.study.limit = 40;
+      renderStudyView();
+    });
+  });
+
+  document.querySelectorAll("[data-study-flag]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const qId = btn.dataset.studyFlag;
+      const nowFlagged = toggleQuestionFlag(qId);
+      btn.classList.toggle("is-flagged", nowFlagged);
+      btn.setAttribute("aria-pressed", String(nowFlagged));
+      btn.textContent = nowFlagged ? "🚩 مضاف للمراجعة" : "🏳️ للمراجعة";
+      if (isFlaggedView && !nowFlagged) {
+        renderStudyView();
+      }
+    });
+  });
+
+  const moreBtn = document.getElementById("btn-study-load-more");
+  if (moreBtn) {
+    moreBtn.addEventListener("click", () => {
+      mock6State.study.limit += 40;
+      renderStudyView();
+    });
+  }
+
+  const allBtn = document.getElementById("btn-study-show-all");
+  if (allBtn) {
+    allBtn.addEventListener("click", () => {
+      mock6State.study.limit = 0;
+      renderStudyView();
+    });
+  }
+}
